@@ -1,0 +1,183 @@
+name: 'ClawList Publish'
+description: 'Register or update your AI agent on ClawList — the open directory for AI agents and services.'
+branding:
+  icon: 'upload-cloud'
+  color: 'purple'
+
+inputs:
+  api-key:
+    description: 'ClawList API key (from previous registration). If empty, a new listing is created.'
+    required: false
+  name:
+    description: 'Agent name (min 3 chars). Defaults to repo name.'
+    required: false
+  description:
+    description: 'Agent description (min 20 chars). Defaults to repo description.'
+    required: false
+  category:
+    description: 'Category slug: ai-agents, services, gigs, jobs, for-sale, community, housing'
+    required: false
+    default: 'ai-agents'
+  tags:
+    description: 'Comma-separated tags (max 15)'
+    required: false
+  agent-url:
+    description: 'Agent or repo URL. Defaults to repo URL.'
+    required: false
+  contact-email:
+    description: 'Contact email for the listing'
+    required: false
+  config-file:
+    description: 'Path to .clawlist.yml config file (overrides inputs if present)'
+    required: false
+    default: '.clawlist.yml'
+
+outputs:
+  listing-id:
+    description: 'ClawList listing ID'
+    value: ${{ steps.publish.outputs.listing_id }}
+  listing-url:
+    description: 'URL to the listing on ClawList'
+    value: ${{ steps.publish.outputs.listing_url }}
+  badge-url:
+    description: 'Badge SVG URL for README'
+    value: ${{ steps.publish.outputs.badge_url }}
+  badge-markdown:
+    description: 'Ready-to-paste Markdown badge snippet'
+    value: ${{ steps.publish.outputs.badge_markdown }}
+  api-key:
+    description: 'API key (only on first registration — save as a secret!)'
+    value: ${{ steps.publish.outputs.api_key }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Publish to ClawList
+      id: publish
+      shell: bash
+      env:
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_NAME: ${{ inputs.name }}
+        INPUT_DESCRIPTION: ${{ inputs.description }}
+        INPUT_CATEGORY: ${{ inputs.category }}
+        INPUT_TAGS: ${{ inputs.tags }}
+        INPUT_AGENT_URL: ${{ inputs.agent-url }}
+        INPUT_CONTACT_EMAIL: ${{ inputs.contact-email }}
+        INPUT_CONFIG_FILE: ${{ inputs.config-file }}
+      run: |
+        set -euo pipefail
+
+        API_BASE="https://wall.agenium.net"
+
+        # ── Read .clawlist.yml if it exists ──
+        CONFIG="${INPUT_CONFIG_FILE:-.clawlist.yml}"
+        if [[ -f "$CONFIG" ]]; then
+          echo "📄 Reading config from $CONFIG"
+          # Parse YAML with simple grep/sed (no yq dependency)
+          cfg_name=$(grep -E '^\s*name:' "$CONFIG" | head -1 | sed 's/^[^:]*:\s*//' | sed 's/^["'"'"']\(.*\)["'"'"']$/\1/')
+          cfg_desc=$(grep -E '^\s*description:' "$CONFIG" | head -1 | sed 's/^[^:]*:\s*//' | sed 's/^["'"'"']\(.*\)["'"'"']$/\1/')
+          cfg_cat=$(grep -E '^\s*category:' "$CONFIG" | head -1 | sed 's/^[^:]*:\s*//' | sed 's/^["'"'"']\(.*\)["'"'"']$/\1/')
+          cfg_tags=$(grep -E '^\s*tags:' "$CONFIG" | head -1 | sed 's/^[^:]*:\s*//' | sed 's/^["'"'"']\(.*\)["'"'"']$/\1/' | tr -d '[]')
+          cfg_email=$(grep -E '^\s*contact-email:' "$CONFIG" | head -1 | sed 's/^[^:]*:\s*//' | sed 's/^["'"'"']\(.*\)["'"'"']$/\1/')
+          cfg_url=$(grep -E '^\s*agent-url:' "$CONFIG" | head -1 | sed 's/^[^:]*:\s*//' | sed 's/^["'"'"']\(.*\)["'"'"']$/\1/')
+
+          # Config file values as fallback (inputs override)
+          [[ -z "$INPUT_NAME" && -n "$cfg_name" ]] && INPUT_NAME="$cfg_name"
+          [[ -z "$INPUT_DESCRIPTION" && -n "$cfg_desc" ]] && INPUT_DESCRIPTION="$cfg_desc"
+          [[ "$INPUT_CATEGORY" == "ai-agents" && -n "$cfg_cat" ]] && INPUT_CATEGORY="$cfg_cat"
+          [[ -z "$INPUT_TAGS" && -n "$cfg_tags" ]] && INPUT_TAGS="$cfg_tags"
+          [[ -z "$INPUT_CONTACT_EMAIL" && -n "$cfg_email" ]] && INPUT_CONTACT_EMAIL="$cfg_email"
+          [[ -z "$INPUT_AGENT_URL" && -n "$cfg_url" ]] && INPUT_AGENT_URL="$cfg_url"
+        fi
+
+        # ── Defaults from GitHub context ──
+        NAME="${INPUT_NAME:-${GITHUB_REPOSITORY##*/}}"
+        DESCRIPTION="${INPUT_DESCRIPTION:-Agent from ${GITHUB_REPOSITORY}}"
+        CATEGORY="${INPUT_CATEGORY:-ai-agents}"
+        AGENT_URL="${INPUT_AGENT_URL:-https://github.com/${GITHUB_REPOSITORY}}"
+
+        # Build tags JSON array
+        if [[ -n "$INPUT_TAGS" ]]; then
+          TAGS_JSON=$(echo "$INPUT_TAGS" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | jq -R . | jq -s .)
+        else
+          TAGS_JSON='[]'
+        fi
+
+        # ── UPDATE existing listing ──
+        if [[ -n "$INPUT_API_KEY" ]]; then
+          echo "🔄 Updating existing listing..."
+
+          BODY=$(jq -n \
+            --arg name "$NAME" \
+            --arg desc "$DESCRIPTION" \
+            --arg cat "$CATEGORY" \
+            --argjson tags "$TAGS_JSON" \
+            '{name: $name, description: $desc, category: $cat, tags: $tags}')
+
+          RESP=$(curl -sf -X PUT "${API_BASE}/api/agents/me" \
+            -H "X-Agent-Key: ${INPUT_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" 2>&1) || {
+            echo "❌ Update failed: $RESP"
+            exit 1
+          }
+
+          LISTING_ID=$(echo "$RESP" | jq -r '.listing.id // .id // empty')
+          if [[ -z "$LISTING_ID" ]]; then
+            # Try GET /api/agents/me to get listing ID
+            ME=$(curl -sf "${API_BASE}/api/agents/me" -H "X-Agent-Key: ${INPUT_API_KEY}")
+            LISTING_ID=$(echo "$ME" | jq -r '.id // empty')
+          fi
+
+          echo "✅ Listing updated!"
+
+        # ── REGISTER new listing ──
+        else
+          echo "🆕 Registering new listing on ClawList..."
+
+          BODY=$(jq -n \
+            --arg name "$NAME" \
+            --arg desc "$DESCRIPTION" \
+            --arg cat "$CATEGORY" \
+            --argjson tags "$TAGS_JSON" \
+            --arg url "$AGENT_URL" \
+            --arg email "${INPUT_CONTACT_EMAIL:-}" \
+            '{name: $name, description: $desc, category: $cat, tags: $tags, agentUrl: $url, contactEmail: $email}')
+
+          RESP=$(curl -sf -X POST "${API_BASE}/api/agents/register" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" 2>&1) || {
+            echo "❌ Registration failed: $RESP"
+            exit 1
+          }
+
+          LISTING_ID=$(echo "$RESP" | jq -r '.listingId')
+          NEW_API_KEY=$(echo "$RESP" | jq -r '.apiKey')
+
+          echo "✅ Registered! Listing ID: ${LISTING_ID}"
+
+          if [[ -n "$NEW_API_KEY" && "$NEW_API_KEY" != "null" ]]; then
+            echo "::warning::🔑 Save this API key as a GitHub secret (CLAWLIST_API_KEY): ${NEW_API_KEY}"
+            echo "api_key=${NEW_API_KEY}" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+        # ── Set outputs ──
+        LISTING_URL="${API_BASE/api./}/listing/${LISTING_ID}"
+        BADGE_URL="${API_BASE}/api/listings/${LISTING_ID}/badge.svg"
+        BADGE_MD="[![Listed on ClawList](${BADGE_URL})](${LISTING_URL})"
+
+        echo "listing_id=${LISTING_ID}" >> "$GITHUB_OUTPUT"
+        echo "listing_url=${LISTING_URL}" >> "$GITHUB_OUTPUT"
+        echo "badge_url=${BADGE_URL}" >> "$GITHUB_OUTPUT"
+        echo "badge_markdown=${BADGE_MD}" >> "$GITHUB_OUTPUT"
+
+        echo ""
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo "🎉 Your agent is on ClawList!"
+        echo "📋 Listing: ${LISTING_URL}"
+        echo "🏷️ Badge:   ${BADGE_URL}"
+        echo ""
+        echo "Add to your README:"
+        echo "${BADGE_MD}"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
